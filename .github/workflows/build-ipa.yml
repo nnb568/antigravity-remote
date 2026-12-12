@@ -21,15 +21,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select the latest available Xcode
-        run: |
-          shopt -s nullglob
-          xcode_versions=(/Applications/Xcode*.app)
-          if ((${#xcode_versions[@]})); then
-            latest_xcode="$(printf '%s\n' "${xcode_versions[@]}" | sort -V | tail -n 1)"
-            sudo xcode-select --switch "$latest_xcode/Contents/Developer"
-          fi
-          xcodebuild -version
+      - name: Check active Xcode version
+        run: xcodebuild -version
 
       - name: Rewrite bundle identifier prefix
         if: ${{ inputs.bundle_id_prefix != '' && inputs.bundle_id_prefix != 'com.solotounicorn.AntigravityRemote' }}
