@@ -1,0 +1,110 @@
+name: Build unsigned IPAs
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id_prefix:
+        description: Bundle identifier prefix
+        required: false
+        type: string
+        default: com.solotounicorn.AntigravityRemote
+  push:
+    branches:
+      - main
+    paths:
+      - antigravity-watch/**
+      - .github/workflows/build-ipa.yml
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the latest available Xcode
+        run: |
+          shopt -s nullglob
+          xcode_versions=(/Applications/Xcode*.app)
+          if ((${#xcode_versions[@]})); then
+            latest_xcode="$(printf '%s\n' "${xcode_versions[@]}" | sort -V | tail -n 1)"
+            sudo xcode-select --switch "$latest_xcode/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Rewrite bundle identifier prefix
+        if: ${{ inputs.bundle_id_prefix != '' && inputs.bundle_id_prefix != 'com.solotounicorn.AntigravityRemote' }}
+        env:
+          BUNDLE_ID_PREFIX: ${{ inputs.bundle_id_prefix }}
+        run: |
+          python3 <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          old_prefix = "com.solotounicorn.AntigravityRemote"
+          new_prefix = os.environ["BUNDLE_ID_PREFIX"]
+          if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*", new_prefix):
+              raise SystemExit("BUNDLE_ID_PREFIX must be a dot-separated bundle identifier prefix")
+
+          root = Path("antigravity-watch")
+          files = [root / "AntigravityWatch.xcodeproj/project.pbxproj"]
+          files.extend(root.rglob("Info.plist"))
+          files.extend(root.rglob("*.entitlements"))
+          pattern = re.compile(re.escape(old_prefix) + r"(?=\.|[^A-Za-z0-9.-]|$)")
+          changed_files = 0
+          for path in dict.fromkeys(files):
+              original = path.read_text(encoding="utf-8")
+              updated, replacements = pattern.subn(new_prefix, original)
+              if replacements:
+                  temporary = path.with_name(path.name + ".tmp")
+                  temporary.write_text(updated, encoding="utf-8")
+                  temporary.chmod(path.stat().st_mode)
+                  temporary.replace(path)
+                  changed_files += 1
+          print(f"Updated bundle identifiers in {changed_files} files")
+          PY
+
+      - name: Archive the iOS app without code signing
+        run: >-
+          xcodebuild archive
+          -project antigravity-watch/AntigravityWatch.xcodeproj
+          -scheme AntigravityRemote
+          -configuration Release
+          -destination 'generic/platform=iOS'
+          -archivePath build/AntigravityRemote.xcarchive
+          CODE_SIGNING_ALLOWED=NO
+          CODE_SIGNING_IDENTITY=''
+          CODE_SIGNING_REQUIRED=NO
+
+      - name: Verify and inspect the archived app
+        run: |
+          app_path="build/AntigravityRemote.xcarchive/Products/Applications/AntigravityRemote.app"
+          test -d "$app_path"
+          ls -la "$app_path"
+          find "$app_path" -maxdepth 2 -type d \( -name Watch -o -name PlugIns \) -print
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          app_path="build/AntigravityRemote.xcarchive/Products/Applications/AntigravityRemote.app"
+          output_dir="build/ipa"
+          staging_dir="$(mktemp -d)"
+          trap 'rm -rf "$staging_dir"' EXIT
+          mkdir -p "$output_dir"
+
+          app_copy="$staging_dir/Payload/AntigravityRemote.app"
+          mkdir -p "$(dirname "$app_copy")"
+          ditto "$app_path" "$app_copy"
+
+          rm -rf "$app_copy/PlugIns/AntigravityShare.appex"
+          find "$app_copy" -type d -name _CodeSignature -prune -exec rm -rf {} +
+          test -d "$app_copy/PlugIns/AntigravityWidgets.appex"
+          test -d "$app_copy/Watch/AntigravityWatch.app"
+          ls -la "$app_copy/PlugIns" "$app_copy/Watch"
+
+          ditto -c -k --sequesterRsrc --keepParent "$staging_dir/Payload" "$output_dir/AntigravityRemote-unsigned.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-remote-unsigned-ipa
+          path: build/ipa/AntigravityRemote-unsigned.ipa
