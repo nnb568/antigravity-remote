@@ -3953,1050 +3953,518 @@ struct iOSChatDetailView: View {
     }
 
     var body: some View {
-        ZStack {
-            AGYTheme.bg.ignoresSafeArea()
+        chatRootView
+    }
 
-            VStack(spacing: 0) {
-                // Slim live status + 1-tap Triage Bar (Mark Done + Color Label right inside the chat!)
-                let isChatDone = client.isChatDone(liveChat.id)
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(client.isConnected ? effectiveStatusColor : Color.red)
-                        .frame(width: 7, height: 7)
-                    Text(client.isConnected ? "\(liveChat.projectName) · \(effectivePhaseLabel)" : "Offline · auto-saved")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(client.isConnected ? AGYTheme.textSecondary : .orange)
-                        .lineLimit(1)
-                    if client.isConnected && liveChat.activeSubagents > 0 {
-                        Text("+\(liveChat.activeSubagents)")
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(Color.purple)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Color.purple.opacity(0.18))
-                            .clipShape(Capsule())
+    @ViewBuilder
+    private var chatRootView: some View {
+        chatLifecycleWithAlerts
+            .onChange(of: liveChat.phase) { _, newPhase in
+                if newPhase == "completed" {
+                    client.markCompletedAsSeenLocally(chatId: chat.id)
+                }
+            }
+            .onChange(of: client.deepLinkNavigationRevision) { _, _ in
+                showLivePreviewsHub = false
+                showArtifactsDiffSheet = false
+                previewMedia = nil
+                showPhotoPicker = false
+                showCamera = false
+                showFileImporter = false
+                Task {
+                    await loadMessages(forceFresh: true)
+                }
+            }
+            .onChange(of: draftText) { _, newValue in
+                if selectedSlashCommand == nil,
+                   let promoted = extractTypedSlashCommand(from: newValue, commands: client.slashCommands, requireTrailingWhitespace: true) {
+                    selectedSlashCommand = promoted.command
+                    draftText = promoted.remainder
+                    return
+                }
+                persistCurrentChatDraftState(immediate: false)
+            }
+            .onChange(of: selectedSlashCommand) { _, _ in
+                persistCurrentChatDraftState(immediate: false)
+            }
+            .onChange(of: pendingAttachments) { _, _ in
+                persistCurrentChatDraftState(immediate: false)
+            }
+            .onChange(of: selectedListItems) { _, _ in
+                persistCurrentChatDraftState(immediate: false)
+            }
+            .onChange(of: selectingMessageIds) { _, _ in
+                persistCurrentChatDraftState(immediate: false)
+            }
+            .onChange(of: selectedOptionsByQ) { _, _ in
+                persistCurrentChatDraftState(immediate: false)
+            }
+            .onChange(of: writeInByQ) { _, _ in
+                persistCurrentChatDraftState(immediate: false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                persistCurrentChatDraftState(immediate: true)
+            }
+            .onDisappear {
+                if voiceRecorder.isRecording {
+                    voiceRecorder.cancelRecording()
+                }
+                persistCurrentChatDraftState(immediate: true)
+                if liveChat.isCompleted {
+                    client.markCompletedAsSeenLocally(chatId: chat.id)
+                }
+                if client.currentlyViewedChatId == chat.id {
+                    client.currentlyViewedChatId = nil
+                }
+            }
+            .task {
+                let needsFullFetch = messages.isEmpty || liveChat.isWorking || liveChat.isWaiting
+                await loadMessages(forceFresh: needsFullFetch)
+                Task { await client.refreshStatus() }
+                while !Task.isCancelled {
+                    let isActive = liveChat.isWorking || liveChat.isWaiting || isOptimisticallyThinking || !liveThinking.isEmpty
+                    let sleepNanos: UInt64 = isActive ? 850_000_000 : 2_500_000_000
+                    try? await Task.sleep(nanoseconds: sleepNanos)
+                    if Task.isCancelled { break }
+                    await loadMessages(forceFresh: false)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var chatLifecycleWithAlerts: some View {
+        chatChromeWithToolbar
+            .onAppear {
+                client.currentlyViewedChatId = chat.id
+                client.markCompletedAsSeenLocally(chatId: chat.id)
+                restoreSavedChatStateIfNeeded()
+                Task {
+                    await client.fetchSlashCommands(projectId: liveChat.projectId)
+                    if selectedSlashCommand == nil,
+                       let savedCmdName = client.chatDrafts[chat.id]?.slashCommandName {
+                        selectedSlashCommand = client.slashCommands.first(where: { $0.name == savedCmdName })
                     }
-                    Spacer(minLength: 4)
-
-                    if liveChat.isWorking && client.isConnected {
-                        Button {
-                            Task { await stopGenerationFromUI() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if isStopping {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .tint(.white)
-                                } else {
-                                    Image(systemName: "stop.fill")
-                                        .font(.system(size: 9, weight: .bold))
-                                }
-                                Text(isStopping ? "Stopping..." : "Stop")
-                                    .font(.system(size: 11, weight: .bold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8.5)
-                            .padding(.vertical, 3.5)
-                            .background(Color.red.opacity(0.88))
-                            .clipShape(Capsule())
+                }
+                if messages.isEmpty {
+                    if let inMem = client.cachedChatStream(for: chat.id) {
+                        messages = inMem.messages
+                        if liveChat.isWorking {
+                            liveThinking = inMem.liveThinking ?? ""
+                            liveTools = inMem.liveTools ?? []
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isStopping)
-                    }
-
-                    // 1-tap Inline Color Swatch Toggle Pill
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            showInlineColorBar.toggle()
+                        queuedMessages = inMem.queuedMessages ?? []
+                        if liveChat.isWaiting {
+                            pendingQuestions = inMem.pendingQuestions ?? []
                         }
-                    } label: {
-                        HStack(spacing: 4.5) {
-                            if let tag = liveChat.resolvedColorTag {
-                                Circle()
-                                    .fill(tag.color)
-                                    .frame(width: 8.5, height: 8.5)
-                                Text(tag.label)
-                                    .font(.system(size: 11, weight: .semibold))
-                            } else {
-                                Image(systemName: "tag")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("Label")
-                                    .font(.system(size: 11, weight: .medium))
-                            }
+                        if !liveChat.isWorking {
+                            agentError = inMem.agentError
                         }
-                        .foregroundStyle(liveChat.resolvedColorTag != nil ? AGYTheme.textPrimary : AGYTheme.textSecondary)
-                        .padding(.horizontal, 8.5)
-                        .padding(.vertical, 4)
-                        .background(
-                            liveChat.resolvedColorTag != nil
-                                ? liveChat.resolvedColorTag!.color.opacity(0.22)
-                                : AGYTheme.surfaceElevated
-                        )
-                        .overlay(
-                            Capsule().stroke(
-                                showInlineColorBar
-                                    ? AGYTheme.accent
-                                    : (liveChat.resolvedColorTag?.color.opacity(0.65) ?? AGYTheme.border),
-                                lineWidth: 1
-                            )
-                        )
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Toggle color label picker")
-
-                    // 1-tap Mark Done Toggle Pill (removes chat from Today tab!)
-                    Button {
-                        let targetDone = !isChatDone
+                        isLoading = inMem.messages.isEmpty && pendingQuestions.isEmpty && agentError == nil
+                    } else {
                         Task {
-                            let res = await client.setChatDone(chatId: liveChat.id, done: targetDone)
-                            bannerIsError = !res.ok
-                            let msg = res.ok
-                                ? (res.done ? "✓ Marked Done (hidden from Today)" : "Reopened in Today")
-                                : (res.error ?? "Failed to update Done state")
-                            statusBanner = msg
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                                if statusBanner == msg { statusBanner = nil }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: isChatDone ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 11.5, weight: .bold))
-                            Text("Done")
-                                .font(.system(size: 11, weight: .bold))
-                        }
-                        .foregroundStyle(isChatDone ? Color.black : Color.green)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(isChatDone ? Color.green : Color.green.opacity(0.14))
-                        .overlay(
-                            Capsule().stroke(isChatDone ? Color.clear : Color.green.opacity(0.45), lineWidth: 1)
-                        )
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(isChatDone ? "Reopen chat in Today" : "Mark chat as Done")
-
-                    if isChatDone, openedFromToday, let nextChat = nextTodayChat {
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            persistCurrentChatDraftState(immediate: true)
-                            onOpenNextTodayChat?(nextChat)
-                        } label: {
-                            HStack(spacing: 3) {
-                                Text("Next")
-                                    .font(.system(size: 11, weight: .bold))
-                                Image(systemName: "arrow.right")
-                                    .font(.system(size: 9.5, weight: .bold))
-                            }
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 8.5)
-                            .padding(.vertical, 4)
-                            .background(AGYTheme.accent)
-                            .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Open next chat in Today")
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(AGYTheme.surface)
-
-                // Fast 1-tap inline 7-color swatch bar inside the chat
-                if showInlineColorBar {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(ChatColorTag.allCases) { tag in
-                                let isActive = (liveChat.resolvedColorTag == tag)
-                                Button {
-                                    let next = isActive ? nil : tag.rawValue
-                                    withAnimation(.easeOut(duration: 0.14)) {
-                                        showInlineColorBar = false
-                                    }
-                                    Task {
-                                        let res = await client.setChatColor(chatId: liveChat.id, color: next)
-                                        bannerIsError = !res.ok
-                                        let msg = res.ok
-                                            ? (res.color != nil ? "Tagged \(tag.label)" : "Color cleared")
-                                            : (res.error ?? "Failed to update color")
-                                        statusBanner = msg
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                            if statusBanner == msg { statusBanner = nil }
-                                        }
-                                    }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Circle()
-                                            .fill(tag.color)
-                                            .frame(width: 14, height: 14)
-                                            .overlay(
-                                                Circle().stroke(isActive ? Color.white : Color.white.opacity(0.28), lineWidth: isActive ? 2 : 0.8)
-                                            )
-                                        Text(tag.label)
-                                            .font(.system(size: 11.5, weight: isActive ? .bold : .medium))
-                                            .foregroundStyle(isActive ? AGYTheme.textPrimary : AGYTheme.textSecondary)
-                                    }
-                                    .padding(.horizontal, 8.5)
-                                    .padding(.vertical, 5)
-                                    .background(isActive ? tag.color.opacity(0.24) : AGYTheme.surfaceElevated)
-                                    .overlay(
-                                        Capsule().stroke(isActive ? tag.color : AGYTheme.border, lineWidth: 1)
-                                    )
-                                    .clipShape(Capsule())
+                            if let diskStream = await client.loadCachedChatStreamAsync(for: chat.id),
+                               self.messages.isEmpty {
+                                self.messages = diskStream.messages
+                                if self.liveChat.isWorking {
+                                    self.liveThinking = diskStream.liveThinking ?? ""
+                                    self.liveTools = diskStream.liveTools ?? []
                                 }
-                                .buttonStyle(.plain)
-                            }
-
-                            if liveChat.resolvedColorTag != nil {
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.14)) {
-                                        showInlineColorBar = false
-                                    }
-                                    Task {
-                                        _ = await client.setChatColor(chatId: liveChat.id, color: nil)
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 9.5, weight: .bold))
-                                        Text("Clear")
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                    }
-                                    .foregroundStyle(AGYTheme.textSecondary)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(AGYTheme.surfaceElevated)
-                                    .overlay(Capsule().stroke(AGYTheme.border, lineWidth: 1))
-                                    .clipShape(Capsule())
+                                self.queuedMessages = diskStream.queuedMessages ?? []
+                                if self.liveChat.isWaiting && self.pendingQuestions.isEmpty {
+                                    self.pendingQuestions = diskStream.pendingQuestions ?? []
                                 }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                    }
-                    .background(AGYTheme.surface)
-                    .overlay(Rectangle().fill(AGYTheme.divider).frame(height: 1), alignment: .top)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
-                Rectangle().fill(AGYTheme.divider).frame(height: 1)
-
-                // Messages + Live Thinking + Queue (Antigravity editorial markdown style)
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 14) {
-                            if isLoading {
-                                ProgressView()
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.top, 24)
-                            } else if messages.isEmpty {
-                                Text("No messages yet")
-                                    .font(.caption)
-                                    .foregroundStyle(AGYTheme.textMuted)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.top, 24)
-                            } else {
-                                ForEach(messages) { msg in
-                                    if msg.isUser {
-                                        // Understated matte-dark user bubble (+ attached photos/files)
-                                        HStack {
-                                            Spacer(minLength: 36)
-                                            VStack(alignment: .trailing, spacing: 6) {
-                                                if !msg.attachments.isEmpty {
-                                                    AGYMessageAttachmentsView(
-                                                        attachments: msg.attachments,
-                                                        alignTrailing: true
-                                                    ) { media, gallery in
-                                                        previewGallery = gallery
-                                                        previewMedia = media
-                                                    }
-                                                }
-                                                let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                                if !trimmed.isEmpty {
-                                                    Text(msg.text)
-                                                        .font(.system(size: 14.5))
-                                                        .foregroundStyle(AGYTheme.textPrimary)
-                                                        .fixedSize(horizontal: false, vertical: true)
-                                                        .textSelection(.enabled)
-                                                        .padding(.horizontal, 13)
-                                                        .padding(.vertical, 9)
-                                                        .background(AGYTheme.surfaceElevated)
-                                                        .overlay(
-                                                            RoundedRectangle(cornerRadius: 14)
-                                                                .stroke(AGYTheme.border, lineWidth: 1)
-                                                        )
-                                                        .clipShape(RoundedRectangle(cornerRadius: 14))
-
-                                                    // Subtle timestamp + copy footer
-                                                    HStack(spacing: 10) {
-                                                        let rel = formatRelativeTime(msg.timestamp)
-                                                        if !rel.isEmpty {
-                                                            Text(rel == "now" ? "just now" : rel)
-                                                                .font(.system(size: 11))
-                                                                .foregroundStyle(AGYTheme.textMuted)
-                                                        }
-                                                        Button {
-                                                            copyMessageText(msg)
-                                                        } label: {
-                                                            Image(systemName: copiedMessageId == msg.id ? "checkmark" : "doc.on.doc")
-                                                                .font(.system(size: 12))
-                                                                .foregroundStyle(copiedMessageId == msg.id ? Color.green : AGYTheme.textMuted)
-                                                                .padding(.vertical, 2)
-                                                                .padding(.horizontal, 4)
-                                                                .contentShape(Rectangle())
-                                                        }
-                                                        .buttonStyle(.plain)
-                                                        .accessibilityLabel("Copy message")
-                                                    }
-                                                    .padding(.trailing, 2)
-                                                }
-                                            }
-                                        }
-                                        .id(msg.id)
-                                    } else {
-                                        // Full-width flat editorial Markdown response (no bubble, just like Antigravity!)
-                                        let msgListItems = AGYMarkdownListCache.shared.items(for: msg.text, messageId: msg.id)
-                                        let isMsgSelecting = selectingMessageIds.contains(msg.id)
-                                        let msgSelectionMap = selectionOrderMap(forMessageId: msg.id)
-                                        let selectedInMsgCount = msgSelectionMap.count
-
-                                        VStack(alignment: .leading, spacing: 8) {
-                                            if isMsgSelecting && !msgListItems.isEmpty {
-                                                messageListSelectionHeader(
-                                                    msgId: msg.id,
-                                                    items: msgListItems,
-                                                    selectedCount: selectedInMsgCount
-                                                )
-                                            } else if msgListItems.count >= 3 {
-                                                HStack {
-                                                    Spacer()
-                                                    messageSelectPillButton(
-                                                        msgId: msg.id,
-                                                        totalCount: msgListItems.count,
-                                                        selectedCount: selectedInMsgCount,
-                                                        isSelecting: false
-                                                    )
-                                                }
-                                            }
-
-                                            if !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                                AGYMarkdownView(
-                                                    markdown: msg.text,
-                                                    messageId: msg.id,
-                                                    chatId: liveChat.id,
-                                                    isSelecting: isMsgSelecting,
-                                                    selectionOrderByKey: msgSelectionMap,
-                                                    hasSelectableList: !msgListItems.isEmpty,
-                                                    onToggleItem: { item in
-                                                        toggleSelectedListItem(item)
-                                                    },
-                                                    onSetItemSelected: { item, shouldSelect in
-                                                        setListItemSelected(item, selected: shouldSelect)
-                                                    },
-                                                    onActivateSelectionWithBlock: { tappedBlockId in
-                                                        activateSelectionForMessage(
-                                                            msgId: msg.id,
-                                                            items: msgListItems,
-                                                            initialBlockId: tappedBlockId
-                                                        )
-                                                    },
-                                                    onTapImage: { media, gallery in
-                                                        previewGallery = gallery
-                                                        previewMedia = media
-                                                    },
-                                                    onOpenFileLink: handleFileLinkTap
-                                                )
-                                                .equatable()
-                                            }
-                                            let displayAttachments = AGYMediaHelper.filterOutInlineAttachments(
-                                                msg.attachments,
-                                                in: msg.text
-                                            )
-                                            if !displayAttachments.isEmpty {
-                                                AGYMessageAttachmentsView(
-                                                    attachments: displayAttachments,
-                                                    alignTrailing: false
-                                                ) { media, gallery in
-                                                    previewGallery = gallery
-                                                    previewMedia = media
-                                                }
-                                            }
-
-                                            // Subtle timestamp + interactive list picker + copy footer
-                                            HStack(spacing: 10) {
-                                                if !msgListItems.isEmpty || isMsgSelecting || selectedInMsgCount > 0 {
-                                                    messageSelectPillButton(
-                                                        msgId: msg.id,
-                                                        totalCount: msgListItems.count,
-                                                        selectedCount: selectedInMsgCount,
-                                                        isSelecting: isMsgSelecting
-                                                    )
-                                                }
-
-                                                Spacer()
-                                                let rel = formatRelativeTime(msg.timestamp)
-                                                if !rel.isEmpty {
-                                                    Text(rel == "now" ? "just now" : rel)
-                                                        .font(.system(size: 11))
-                                                        .foregroundStyle(AGYTheme.textMuted)
-                                                }
-                                                Button {
-                                                    copyMessageText(msg)
-                                                } label: {
-                                                    Image(systemName: copiedMessageId == msg.id ? "checkmark" : "doc.on.doc")
-                                                        .font(.system(size: 12))
-                                                        .foregroundStyle(copiedMessageId == msg.id ? Color.green : AGYTheme.textMuted)
-                                                        .padding(.vertical, 2)
-                                                        .padding(.horizontal, 4)
-                                                        .contentShape(Rectangle())
-                                                }
-                                                .buttonStyle(.plain)
-                                                .accessibilityLabel("Copy message")
-                                            }
-                                            .padding(.top, 2)
-                                        }
-                                        .padding(.horizontal, 2)
-                                        .id(msg.id)
-                                    }
+                                if !self.liveChat.isWorking && self.agentError == nil {
+                                    self.agentError = diskStream.agentError
+                                }
+                                if !diskStream.messages.isEmpty || !self.pendingQuestions.isEmpty || self.agentError != nil {
+                                    self.isLoading = false
                                 }
                             }
-
-                            // Live agent reasoning + active tools
-                            if shouldShowThinkingCard && !shouldShowThinkingAfterOutbox {
-                                liveThinkingCard
-                                    .id("live-thinking")
-                            }
-
-                            // Interactive Pending Questions card (choose answer directly on iPhone!)
-                            if !pendingQuestions.isEmpty {
-                                pendingQuestionsCard
-                                    .id("pending-questions-card")
-                            }
-
-                            // Agent Terminated Due to Error card + Retry button
-                            if let errInfo = effectiveAgentError {
-                                agentErrorRetryCard(errInfo)
-                                    .id("agent-error-card")
-                            }
-
-                            // Queued messages
-                            if !queuedMessages.isEmpty {
-                                ForEach(queuedMessages) { q in
-                                    let isReturning = (cancellingQueuedId == q.id)
-                                    let isSendingNow = (sendingQueuedId == q.id)
-                                    let isQueueBusy = (cancellingQueuedId != nil || sendingQueuedId != nil)
-                                    HStack {
-                                        Spacer(minLength: 32)
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            HStack(spacing: 6) {
-                                                Text("⏳ Queued")
-                                                    .font(.system(size: 10, weight: .bold))
-                                                    .foregroundStyle(.orange)
-                                                Spacer(minLength: 6)
-
-                                                Button {
-                                                    guard !isQueueBusy else { return }
-                                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                                    Task { await sendQueuedImmediately(q) }
-                                                } label: {
-                                                    HStack(spacing: 4) {
-                                                        if isSendingNow {
-                                                            ProgressView()
-                                                                .controlSize(.mini)
-                                                                .tint(.black)
-                                                        } else {
-                                                            Image(systemName: "bolt.fill")
-                                                                .font(.system(size: 9.5, weight: .bold))
-                                                        }
-                                                        Text(isSendingNow ? "Sending..." : "Send Now")
-                                                            .font(.system(size: 10.5, weight: .bold))
-                                                    }
-                                                    .foregroundStyle(.black)
-                                                    .padding(.horizontal, 8.5)
-                                                    .padding(.vertical, 3.5)
-                                                    .background(Color.orange)
-                                                    .clipShape(Capsule())
-                                                }
-                                                .buttonStyle(.plain)
-                                                .disabled(isQueueBusy)
-
-                                                Button {
-                                                    guard !isQueueBusy else { return }
-                                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                                    Task { await returnQueuedToComposer(q) }
-                                                } label: {
-                                                    HStack(spacing: 4) {
-                                                        if isReturning {
-                                                            ProgressView()
-                                                                .controlSize(.mini)
-                                                                .tint(.orange)
-                                                        } else {
-                                                            Image(systemName: "arrow.uturn.down")
-                                                                .font(.system(size: 10, weight: .bold))
-                                                        }
-                                                        Text(isReturning ? "Returning..." : "Return")
-                                                            .font(.system(size: 10.5, weight: .semibold))
-                                                    }
-                                                    .foregroundStyle(.orange)
-                                                    .padding(.horizontal, 8)
-                                                    .padding(.vertical, 3.5)
-                                                    .background(Color.orange.opacity(0.16))
-                                                    .overlay(
-                                                        Capsule().stroke(Color.orange.opacity(0.45), lineWidth: 0.8)
-                                                    )
-                                                    .clipShape(Capsule())
-                                                }
-                                                .buttonStyle(.plain)
-                                                .disabled(isQueueBusy)
-                                            }
-                                            Text(q.text)
-                                                .font(.system(size: 14))
-                                                .foregroundStyle(AGYTheme.textPrimary)
-                                        }
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 8)
-                                        .background(Color.orange.opacity(0.14))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 13)
-                                                .strokeBorder(Color.orange.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                                        )
-                                        .clipShape(RoundedRectangle(cornerRadius: 13))
-                                    }
-                                    .id("queued-\(q.id)")
-                                }
-                            }
-
-                            // Local Outbox (sending / unsent messages preserved across disconnects)
-                            if !chatOutbox.isEmpty {
-                                ForEach(chatOutbox) { outMsg in
-                                    outboxBubbleView(outMsg)
-                                        .id("outbox-\(outMsg.id.uuidString)")
-                                }
-                            }
-
-                            // Optimistic Thinking card immediately below newly sent message
-                            if shouldShowThinkingAfterOutbox {
-                                liveThinkingCard
-                                    .id("live-thinking")
-                            }
-                        }
-                        .padding(.leading, 12)
-                        .padding(.trailing, 14)
-                        .padding(.vertical, 10)
-                        .background(AGYScrollViewIntrospector(controller: scrollController))
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .contentShape(Rectangle())
-                    .simultaneousGesture(
-                        TapGesture().onEnded {
-                            isComposerFocused = false
-                            dismissKeyboard()
-                        }
-                    )
-                    .overlay(alignment: .trailing) {
-                        AGYChatScrollbarOverlay(controller: scrollController)
-                    }
-                    .onChange(of: messages.count) { _, _ in
-                        if shouldShowThinkingCard {
-                            withAnimation { proxy.scrollTo("live-thinking", anchor: .bottom) }
-                        } else if let last = messages.last {
-                            withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
-                        }
-                    }
-                    .onChange(of: shouldShowThinkingCard) { _, isShowing in
-                        if isShowing {
-                            withAnimation { proxy.scrollTo("live-thinking", anchor: .bottom) }
-                        }
-                    }
-                    .onChange(of: liveChat.isWorking) { _, running in
-                        if running {
-                            if awaitingAgentResponseSince != nil {
-                                awaitingObservedRunning = true
-                            }
-                        } else if awaitingObservedRunning && liveThinking.isEmpty && liveTools.isEmpty {
-                            clearOptimisticThinking()
-                        }
-                    }
-                    .onChange(of: queuedMessages.count) { _, _ in
-                        if let lastQ = queuedMessages.last {
-                            withAnimation { proxy.scrollTo("queued-\(lastQ.id)", anchor: .bottom) }
-                        }
-                    }
-                    .onChange(of: chatOutbox.count) { _, _ in
-                        if let lastOut = chatOutbox.last {
-                            withAnimation { proxy.scrollTo("outbox-\(lastOut.id.uuidString)", anchor: .bottom) }
-                        }
-                    }
-                    .onChange(of: pendingQuestions.count) { _, newCount in
-                        if newCount > 0 {
-                            withAnimation { proxy.scrollTo("pending-questions-card", anchor: .bottom) }
-                        }
-                    }
-                    .onChange(of: effectiveAgentError) { _, newErr in
-                        if newErr != nil {
-                            withAnimation { proxy.scrollTo("agent-error-card", anchor: .bottom) }
-                        }
-                    }
-                }
-
-                if client.isConnected && !failedOutbox.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.red)
-                        Text(failedOutbox.count == 1
-                             ? "Back online · 1 unsent message"
-                             : "Back online · \(failedOutbox.count) unsent")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(AGYTheme.textPrimary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Button {
-                            Task {
-                                beginOptimisticThinking()
-                                let sent = await client.retryAllFailedOutboxMessages(for: chat.id)
-                                if sent > 0 {
-                                    bannerIsError = false
-                                    statusBanner = sent == 1 ? "✓ Message sent" : "✓ Sent: \(sent)"
-                                    try? await Task.sleep(nanoseconds: 150_000_000)
-                                    await loadMessages(forceFresh: true)
-                                } else {
-                                    clearOptimisticThinking()
-                                }
-                            }
-                        } label: {
-                            Text(failedOutbox.count == 1 ? "Send" : "Send All")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(AGYTheme.accent)
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Color.red.opacity(0.10))
-                    .overlay(Rectangle().fill(Color.red.opacity(0.28)).frame(height: 1), alignment: .top)
-                }
-
-                if let banner = statusBanner {
-                    HStack(spacing: 8) {
-                        Text(banner)
-                            .font(.caption2)
-                            .foregroundStyle(bannerIsError ? .red : .green)
-                        if bannerIsError && voiceRecorder.permissionDenied {
-                            Button("Open Settings") {
-                                voiceRecorder.openAppSettings()
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(AGYTheme.accent)
-                            .clipShape(Capsule())
-                        }
-                    }
-                    .padding(.vertical, 3)
-                }
-
-                // Selected list items tray (numbered chips + Insert / Copy / Clear)
-                if !selectedListItems.isEmpty {
-                    AGYSelectedItemsTrayView(
-                        items: selectedListItems,
-                        isExpanded: $isSelectedItemsTrayExpanded,
-                        onRemoveItem: { item in
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            selectedListItems.removeAll { $0.key == item.key }
-                            if selectedListItems.isEmpty {
-                                isSelectedItemsTrayExpanded = false
-                            }
-                        },
-                        onInsertIntoComposer: {
-                            insertSelectedItemsIntoComposer()
-                        },
-                        onCopyAll: {
-                            copySelectedItemsToClipboard()
-                        },
-                        onClearAll: {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                selectedListItems.removeAll()
-                                selectingMessageIds.removeAll()
-                                isSelectedItemsTrayExpanded = false
-                            }
-                        }
-                    )
-                    .padding(.horizontal, 10)
-                    .padding(.top, 4)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-
-                // Multi-attachment preview strip (thumbnails + filenames + individual remove)
-                if !pendingAttachments.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(pendingAttachments) { item in
-                                HStack(spacing: 6) {
-                                    if let thumb = item.thumbnail {
-                                        Image(uiImage: thumb)
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(width: 26, height: 26)
-                                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                                    } else {
-                                        Image(systemName: "doc.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(AGYTheme.accent)
-                                    }
-                                    VStack(alignment: .leading, spacing: 0) {
-                                        Text(item.name)
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(AGYTheme.textPrimary)
-                                            .lineLimit(1)
-                                            .frame(maxWidth: 110, alignment: .leading)
-                                        Text(ByteCountFormatter.string(fromByteCount: Int64(item.data.count), countStyle: .file))
-                                            .font(.system(size: 9))
-                                            .foregroundStyle(AGYTheme.textSecondary)
-                                    }
-                                    Button {
-                                        pendingAttachments.removeAll { $0.id == item.id }
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(AGYTheme.textSecondary)
-                                    }
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(AGYTheme.surfaceElevated)
-                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(AGYTheme.border, lineWidth: 1))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                    }
-                }
-
-                if !matchingSlashCommands.isEmpty {
-                    SlashCommandPopupView(commands: matchingSlashCommands) { cmd in
-                        selectedSlashCommand = cmd
-                        draftText = stripSlashFilterPrefix(from: draftText, commands: client.slashCommands)
-                        showSlashMenu = false
-                        isComposerFocused = true
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 4)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-
-                // Floating Antigravity-style composer card (input + attachments + slash commands + model picker + send)
-                VStack(spacing: 8) {
-                    if let cmd = selectedSlashCommand {
-                        SelectedSlashCommandChipView(command: cmd) {
-                            selectedSlashCommand = nil
-                        }
-                    }
-
-                    let composerPlaceholder: String = {
-                        if let cmd = selectedSlashCommand {
-                            if !selectedListItems.isEmpty {
-                                return "Instruction for /\(cmd.name) on \(selectedListItems.count) selected..."
-                            }
-                            return "Message for /\(cmd.name)... (optional)"
-                        }
-                        if !selectedListItems.isEmpty {
-                            return "Instruction for \(selectedListItems.count) selected (or tap mic)..."
-                        }
-                        return pendingAttachments.isEmpty ? "Ask anything or /command..." : "Comment on files..."
-                    }()
-
-                    TextField(composerPlaceholder, text: $draftText, axis: .vertical)
-                        .font(.system(size: 14))
-                        .foregroundStyle(AGYTheme.textPrimary)
-                        .lineLimit(1...4)
-                        .focused($isComposerFocused)
-                        .submitLabel(.send)
-                        .onSubmit {
-                            triggerSendFromUI()
-                        }
-
-                    HStack(spacing: 8) {
-                        Menu {
-                            if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                                Button {
-                                    showCamera = true
-                                } label: {
-                                    Label("Take Photo", systemImage: "camera")
-                                }
-                            }
-                            Button {
-                                showPhotoPicker = true
-                            } label: {
-                                Label("Photos / Videos (multi-select)", systemImage: "photo.on.rectangle.angled")
-                            }
-                            Button {
-                                showFileImporter = true
-                            } label: {
-                                Label("Choose Files", systemImage: "doc.badge.plus")
-                            }
-                        } label: {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(pendingAttachments.isEmpty ? AGYTheme.textSecondary : AGYTheme.accent)
-                                    .frame(width: 28, height: 28)
-                                    .background(AGYTheme.surfaceElevated)
-                                    .clipShape(Circle())
-                                if !pendingAttachments.isEmpty {
-                                    Text("\(pendingAttachments.count)")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.black)
-                                        .frame(width: 14, height: 14)
-                                        .background(AGYTheme.accent)
-                                        .clipShape(Circle())
-                                        .offset(x: 4, y: -3)
-                                }
-                            }
-                        }
-                        .disabled(isSending)
-
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            if showSlashMenu || slashCommandFilterQuery(for: draftText) != nil {
-                                showSlashMenu = false
-                                if draftText == "/" { draftText = "" }
-                            } else {
-                                showSlashMenu = true
-                                Task { await client.fetchSlashCommands(projectId: liveChat.projectId) }
-                            }
-                        } label: {
-                            let isSlashActive = showSlashMenu || selectedSlashCommand != nil || slashCommandFilterQuery(for: draftText) != nil
-                            Text("/")
-                                .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                .foregroundStyle(isSlashActive ? Color.black : AGYTheme.textSecondary)
-                                .frame(width: 28, height: 28)
-                                .background(isSlashActive ? AGYTheme.accent : AGYTheme.surfaceElevated)
-                                .clipShape(Circle())
-                        }
-                        .disabled(isSending)
-
-                        ModelPickerPill { err in
-                            bannerIsError = true
-                            statusBanner = err
-                        }
-
-                        Spacer(minLength: 4)
-
-                        if voiceRecorder.isRecording {
-                            HStack(spacing: 6) {
-                                Button {
-                                    voiceRecorder.cancelRecording()
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(AGYTheme.textSecondary)
-                                        .frame(width: 28, height: 28)
-                                        .background(AGYTheme.surfaceElevated)
-                                        .clipShape(Circle())
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    Task { await finishAndSendVoiceFromUI() }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Circle()
-                                            .fill(Color.white)
-                                            .frame(width: 6, height: 6)
-                                        Text(String(format: "%d:%02d", voiceRecorder.elapsedSeconds / 60, voiceRecorder.elapsedSeconds % 60))
-                                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                        Image(systemName: "arrow.up")
-                                            .font(.system(size: 11, weight: .bold))
-                                    }
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 30)
-                                    .background(Color.red)
-                                    .clipShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        } else {
-                            if pendingAttachments.isEmpty && draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                let hasSelectedContext = !selectedListItems.isEmpty
-                                Button {
-                                    Task {
-                                        let ok = await voiceRecorder.startRecording()
-                                        if !ok, let err = voiceRecorder.errorMessage {
-                                            bannerIsError = true
-                                            statusBanner = err
-                                            if voiceRecorder.permissionDenied {
-                                                showMicPermissionAlert = true
-                                            }
-                                        }
-                                    }
-                                } label: {
-                                    Group {
-                                        if isSendingVoice {
-                                            ProgressView()
-                                                .controlSize(.mini)
-                                                .tint(AGYTheme.accent)
-                                        } else {
-                                            Image(systemName: "mic.fill")
-                                                .font(.system(size: 13, weight: .semibold))
-                                                .foregroundStyle(hasSelectedContext ? AGYTheme.accent : AGYTheme.textPrimary)
-                                        }
-                                    }
-                                    .frame(width: 30, height: 30)
-                                    .background(hasSelectedContext ? AGYTheme.accent.opacity(0.16) : AGYTheme.surfaceElevated)
-                                    .overlay(
-                                        Circle()
-                                            .stroke(hasSelectedContext ? AGYTheme.accent.opacity(0.55) : Color.clear, lineWidth: 1)
-                                    )
-                                    .clipShape(Circle())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(isSending || isSendingVoice || !client.isConnected)
-                                .accessibilityLabel(hasSelectedContext ? "Record voice instruction for selected items" : "Record voice message")
-                            }
-
-                            if liveChat.isWorking && canSend {
-                                Button {
-                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                    triggerSendFromUI(forceSend: true)
-                                } label: {
-                                    HStack(spacing: 3.5) {
-                                        Image(systemName: "bolt.fill")
-                                            .font(.system(size: 10.5, weight: .bold))
-                                        Text("Now")
-                                            .font(.system(size: 11.5, weight: .bold))
-                                    }
-                                    .foregroundStyle(Color.black)
-                                    .padding(.horizontal, 9.5)
-                                    .frame(height: 30)
-                                    .background(Color.orange)
-                                    .clipShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(isSending)
-                                .accessibilityLabel("Send immediately without queueing")
-                            }
-
-                            Button {
-                                triggerSendFromUI(forceSend: false)
-                            } label: {
-                                Group {
-                                    if isSending {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                            .tint(.white)
-                                    } else {
-                                        Image(systemName: "arrow.up")
-                                            .font(.system(size: 13, weight: .bold))
-                                            .foregroundStyle(canSend ? Color.black : AGYTheme.textMuted)
-                                    }
-                                }
-                                .frame(width: 30, height: 30)
-                                .background(canSend ? AGYTheme.accent : AGYTheme.surfaceElevated)
-                                .clipShape(Circle())
-                            }
-                            .disabled(isSending || !canSend)
-                            .contextMenu {
-                                if liveChat.isWorking && canSend {
-                                    Button {
-                                        triggerSendFromUI(forceSend: true)
-                                    } label: {
-                                        Label("Send Immediately", systemImage: "bolt.fill")
-                                    }
-                                    Button {
-                                        triggerSendFromUI(forceSend: false)
-                                    } label: {
-                                        Label("Queue After Turn", systemImage: "clock")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(AGYTheme.surface)
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(AGYTheme.border, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 16))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(AGYTheme.bg)
-            }
-        }
-        .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItems, maxSelectionCount: 10, matching: .any(of: [.images, .videos]))
-        .onChange(of: selectedPhotoItems) { _, newItems in
-            guard !newItems.isEmpty else { return }
-            Task { await loadPickedPhotos(newItems) }
-        }
-        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            handleImportedFiles(result)
-        }
-        .fullScreenCover(isPresented: $showCamera) {
-            CameraCaptureView { image in
-                if let image {
-                    Task.detached(priority: .userInitiated) {
-                        guard let jpeg = image.jpegData(compressionQuality: 0.85) else { return }
-                        let thumb = makeDownsampledThumbnail(from: jpeg, maxPixelSize: 180) ?? image
-                        let name = "camera_\(Int(Date().timeIntervalSince1970)).jpg"
-                        await MainActor.run {
-                            pendingAttachments.append(PendingAttachment(name: name, data: jpeg, thumbnail: thumb))
-                            statusBanner = nil
                         }
                     }
                 }
             }
-            .ignoresSafeArea()
-        }
-        .fullScreenCover(item: $previewMedia) { media in
-            AGYFullScreenImageSheet(media: media, gallery: previewGallery)
-        }
-        .sheet(isPresented: $showArtifactsDiffSheet, onDismiss: {
-            artifactsSheetTargetChatId = nil
-            artifactsSheetInitialName = nil
-        }) {
-            AGYArtifactsAndDiffSheet(
-                chatId: artifactsSheetTargetChatId ?? liveChat.id,
-                projectId: liveChat.projectId,
-                projectName: liveChat.projectName,
-                initialArtifactName: artifactsSheetInitialName,
-                onAddSelectedItemsToChat: { addedItems in
-                    for item in addedItems where !selectedListItems.contains(where: { $0.key == item.key }) {
-                        selectedListItems.append(item)
-                    }
-                    persistCurrentChatDraftState(immediate: true)
-                    bannerIsError = false
-                    let n = addedItems.count
-                    let msg = "Added \(n) item\(n == 1 ? "" : "s") to chat"
+            .onChange(of: client.didRestoreDrafts) { _, restored in
+                if restored {
+                    restoreSavedChatStateIfNeeded()
+                }
+            }
+            .alert("Microphone Access Required", isPresented: $showMicPermissionAlert) {
+                Button("Open Settings") {
+                    voiceRecorder.openAppSettings()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Enable microphone access in iPhone Settings to record voice messages.")
+            }
+    }
+
+    @ViewBuilder
+    private var chatChromeWithToolbar: some View {
+        chatScreenPresentations
+            .navigationTitle(liveChat.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                chatToolbar
+            }
+    }
+
+    @ToolbarContentBuilder
+    private var chatToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            chatColorMenu
+            Button {
+                Task {
+                    let res = await client.pinChat(chatId: liveChat.id, pinned: !liveChat.pinned)
+                    bannerIsError = !res.ok
+                    let msg = res.ok ? (res.pinned ? "Pinned" : "Unpinned") : (res.error ?? "Failed to update pin")
                     statusBanner = msg
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
                         if statusBanner == msg { statusBanner = nil }
                     }
                 }
-            )
+            } label: {
+                Image(systemName: liveChat.pinned ? "pin.fill" : "pin")
+                    .font(.system(size: 14))
+                    .foregroundStyle(liveChat.pinned ? Color(red: 0.95, green: 0.62, blue: 0.16) : AGYTheme.textPrimary)
+            }
+            .accessibilityLabel(liveChat.pinned ? "Unpin chat" : "Pin chat")
+            Button {
+                isComposerFocused = false
+                dismissKeyboard()
+                showLivePreviewsHub = true
+            } label: {
+                Image(systemName: "network")
+                    .font(.system(size: 14))
+                    .foregroundStyle(client.localPortsCount > 0 ? Color(red: 0.24, green: 0.84, blue: 0.54) : AGYTheme.textPrimary)
+            }
+            .accessibilityLabel("Live Previews")
+            Button {
+                isComposerFocused = false
+                dismissKeyboard()
+                artifactsSheetTargetChatId = nil
+                artifactsSheetInitialName = nil
+                showArtifactsDiffSheet = true
+            } label: {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 14))
+            }
+            Button {
+                Task {
+                    await client.openOnMac(chatId: liveChat.id, projectId: liveChat.projectId)
+                }
+            } label: {
+                Image(systemName: "laptopcomputer")
+                    .font(.system(size: 14))
+            }
         }
-        .sheet(isPresented: $showLivePreviewsHub) {
-            LivePreviewsHubSheet(sourceChatId: liveChat.id, sourceProjectId: liveChat.projectId)
+    }
+
+    @ViewBuilder
+    private var chatColorMenu: some View {
+        Menu {
+            ForEach(ChatColorTag.allCases) { tag in
+                Button {
+                    let next = (liveChat.resolvedColorTag == tag) ? nil : tag.rawValue
+                    Task {
+                        let res = await client.setChatColor(chatId: liveChat.id, color: next)
+                        bannerIsError = !res.ok
+                        let msg = res.ok
+                            ? (res.color != nil ? "Tagged \(tag.label)" : "Color cleared")
+                            : (res.error ?? "Failed to update color")
+                        statusBanner = msg
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                            if statusBanner == msg { statusBanner = nil }
+                        }
+                    }
+                } label: {
+                    Label {
+                        Text(liveChat.resolvedColorTag == tag ? "\(tag.label) ✓" : tag.label)
+                    } icon: {
+                        Image(uiImage: tag.menuDotImage())
+                    }
+                }
+            }
+            if liveChat.resolvedColorTag != nil {
+                Divider()
+                Button(role: .destructive) {
+                    Task {
+                        let res = await client.setChatColor(chatId: liveChat.id, color: nil)
+                        bannerIsError = !res.ok
+                        let msg = res.ok ? "Color cleared" : (res.error ?? "Failed to clear color")
+                        statusBanner = msg
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                            if statusBanner == msg { statusBanner = nil }
+                        }
+                    }
+                } label: {
+                    Label("Clear Color", systemImage: "xmark.circle")
+                }
+            }
+        } label: {
+            if let tag = liveChat.resolvedColorTag {
+                Image(systemName: "circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(tag.color)
+            } else {
+                Image(systemName: "tag")
+                    .font(.system(size: 14))
+                    .foregroundStyle(AGYTheme.textPrimary)
+            }
         }
-        .navigationTitle(liveChat.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu {
+        .accessibilityLabel("Color tag")
+    }
+
+    @ViewBuilder
+    private var chatScreenPresentations: some View {
+        chatScaffold
+            .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItems, maxSelectionCount: 10, matching: .any(of: [.images, .videos]))
+            .onChange(of: selectedPhotoItems) { _, newItems in
+                guard !newItems.isEmpty else { return }
+                Task { await loadPickedPhotos(newItems) }
+            }
+            .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                handleImportedFiles(result)
+            }
+            .fullScreenCover(isPresented: $showCamera) {
+                CameraCaptureView { image in
+                    if let image {
+                        Task.detached(priority: .userInitiated) {
+                            guard let jpeg = image.jpegData(compressionQuality: 0.85) else { return }
+                            let thumb = makeDownsampledThumbnail(from: jpeg, maxPixelSize: 180) ?? image
+                            let name = "camera_\(Int(Date().timeIntervalSince1970)).jpg"
+                            await MainActor.run {
+                                pendingAttachments.append(PendingAttachment(name: name, data: jpeg, thumbnail: thumb))
+                                statusBanner = nil
+                            }
+                        }
+                    }
+                }
+                .ignoresSafeArea()
+            }
+            .fullScreenCover(item: $previewMedia) { media in
+                AGYFullScreenImageSheet(media: media, gallery: previewGallery)
+            }
+            .sheet(isPresented: $showArtifactsDiffSheet, onDismiss: {
+                artifactsSheetTargetChatId = nil
+                artifactsSheetInitialName = nil
+            }) {
+                AGYArtifactsAndDiffSheet(
+                    chatId: artifactsSheetTargetChatId ?? liveChat.id,
+                    projectId: liveChat.projectId,
+                    projectName: liveChat.projectName,
+                    initialArtifactName: artifactsSheetInitialName,
+                    onAddSelectedItemsToChat: { addedItems in
+                        for item in addedItems where !selectedListItems.contains(where: { $0.key == item.key }) {
+                            selectedListItems.append(item)
+                        }
+                        persistCurrentChatDraftState(immediate: true)
+                        bannerIsError = false
+                        let n = addedItems.count
+                        let msg = "Added \(n) item\(n == 1 ? "" : "s") to chat"
+                        statusBanner = msg
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                            if statusBanner == msg { statusBanner = nil }
+                        }
+                    }
+                )
+            }
+            .sheet(isPresented: $showLivePreviewsHub) {
+                LivePreviewsHubSheet(sourceChatId: liveChat.id, sourceProjectId: liveChat.projectId)
+            }
+    }
+
+    @ViewBuilder
+    private var chatScaffold: some View {
+        ZStack {
+            AGYTheme.bg.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                chatHeaderBar
+                inlineColorBarSection
+                sectionDivider
+                messagesScrollSection
+                failedOutboxBannerSection
+                statusBannerSection
+                selectedItemsTraySection
+                attachmentPreviewSection
+                slashCommandPopupSection
+                composerSection
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var chatHeaderBar: some View {
+        // Slim live status + 1-tap Triage Bar (Mark Done + Color Label right inside the chat!)
+        let isChatDone = client.isChatDone(liveChat.id)
+        HStack(spacing: 6) {
+            Circle()
+                .fill(client.isConnected ? effectiveStatusColor : Color.red)
+                .frame(width: 7, height: 7)
+            Text(client.isConnected ? "\(liveChat.projectName) · \(effectivePhaseLabel)" : "Offline · auto-saved")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(client.isConnected ? AGYTheme.textSecondary : .orange)
+                .lineLimit(1)
+            if client.isConnected && liveChat.activeSubagents > 0 {
+                Text("+\(liveChat.activeSubagents)")
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color.purple)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.purple.opacity(0.18))
+                    .clipShape(Capsule())
+            }
+            Spacer(minLength: 4)
+
+            chatHeaderActionButtons(isChatDone: isChatDone)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(AGYTheme.surface)
+    }
+
+    @ViewBuilder
+    private func chatHeaderActionButtons(isChatDone: Bool) -> some View {
+        HStack(spacing: 6) {
+            if liveChat.isWorking && client.isConnected {
+                Button {
+                    Task { await stopGenerationFromUI() }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isStopping {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        Text(isStopping ? "Stopping..." : "Stop")
+                            .font(.system(size: 11, weight: .bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 3.5)
+                    .background(Color.red.opacity(0.88))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isStopping)
+            }
+
+            // 1-tap Inline Color Swatch Toggle Pill
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showInlineColorBar.toggle()
+                }
+            } label: {
+                HStack(spacing: 4.5) {
+                    if let tag = liveChat.resolvedColorTag {
+                        Circle()
+                            .fill(tag.color)
+                            .frame(width: 8.5, height: 8.5)
+                        Text(tag.label)
+                            .font(.system(size: 11, weight: .semibold))
+                    } else {
+                        Image(systemName: "tag")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Label")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                }
+                .foregroundStyle(liveChat.resolvedColorTag != nil ? AGYTheme.textPrimary : AGYTheme.textSecondary)
+                .padding(.horizontal, 8.5)
+                .padding(.vertical, 4)
+                .background(
+                    liveChat.resolvedColorTag != nil
+                        ? liveChat.resolvedColorTag!.color.opacity(0.22)
+                        : AGYTheme.surfaceElevated
+                )
+                .overlay(
+                    Capsule().stroke(
+                        showInlineColorBar
+                            ? AGYTheme.accent
+                            : (liveChat.resolvedColorTag?.color.opacity(0.65) ?? AGYTheme.border),
+                        lineWidth: 1
+                    )
+                )
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Toggle color label picker")
+
+            // 1-tap Mark Done Toggle Pill (removes chat from Today tab!)
+            Button {
+                let targetDone = !isChatDone
+                Task {
+                    let res = await client.setChatDone(chatId: liveChat.id, done: targetDone)
+                    bannerIsError = !res.ok
+                    let msg = res.ok
+                        ? (res.done ? "✓ Marked Done (hidden from Today)" : "Reopened in Today")
+                        : (res.error ?? "Failed to update Done state")
+                    statusBanner = msg
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                        if statusBanner == msg { statusBanner = nil }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isChatDone ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 11.5, weight: .bold))
+                    Text("Done")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .foregroundStyle(isChatDone ? Color.black : Color.green)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(isChatDone ? Color.green : Color.green.opacity(0.14))
+                .overlay(
+                    Capsule().stroke(isChatDone ? Color.clear : Color.green.opacity(0.45), lineWidth: 1)
+                )
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isChatDone ? "Reopen chat in Today" : "Mark chat as Done")
+
+            if isChatDone, openedFromToday, let nextChat = nextTodayChat {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    persistCurrentChatDraftState(immediate: true)
+                    onOpenNextTodayChat?(nextChat)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("Next")
+                            .font(.system(size: 11, weight: .bold))
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 9.5, weight: .bold))
+                    }
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 4)
+                    .background(AGYTheme.accent)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open next chat in Today")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var inlineColorBarSection: some View {
+        // Fast 1-tap inline 7-color swatch bar inside the chat
+        if showInlineColorBar {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
                     ForEach(ChatColorTag.allCases) { tag in
+                        let isActive = (liveChat.resolvedColorTag == tag)
                         Button {
-                            let next = (liveChat.resolvedColorTag == tag) ? nil : tag.rawValue
+                            let next = isActive ? nil : tag.rawValue
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                showInlineColorBar = false
+                            }
                             Task {
                                 let res = await client.setChatColor(chatId: liveChat.id, color: next)
                                 bannerIsError = !res.ok
@@ -5004,223 +4472,889 @@ struct iOSChatDetailView: View {
                                     ? (res.color != nil ? "Tagged \(tag.label)" : "Color cleared")
                                     : (res.error ?? "Failed to update color")
                                 statusBanner = msg
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                     if statusBanner == msg { statusBanner = nil }
                                 }
                             }
                         } label: {
-                            Label {
-                                Text(liveChat.resolvedColorTag == tag ? "\(tag.label) ✓" : tag.label)
-                            } icon: {
-                                Image(uiImage: tag.menuDotImage())
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(tag.color)
+                                    .frame(width: 14, height: 14)
+                                    .overlay(
+                                        Circle().stroke(isActive ? Color.white : Color.white.opacity(0.28), lineWidth: isActive ? 2 : 0.8)
+                                    )
+                                Text(tag.label)
+                                    .font(.system(size: 11.5, weight: isActive ? .bold : .medium))
+                                    .foregroundStyle(isActive ? AGYTheme.textPrimary : AGYTheme.textSecondary)
                             }
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 5)
+                            .background(isActive ? tag.color.opacity(0.24) : AGYTheme.surfaceElevated)
+                            .overlay(
+                                Capsule().stroke(isActive ? tag.color : AGYTheme.border, lineWidth: 1)
+                            )
+                            .clipShape(Capsule())
                         }
+                        .buttonStyle(.plain)
                     }
+
                     if liveChat.resolvedColorTag != nil {
-                        Divider()
-                        Button(role: .destructive) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                showInlineColorBar = false
+                            }
                             Task {
-                                let res = await client.setChatColor(chatId: liveChat.id, color: nil)
-                                bannerIsError = !res.ok
-                                let msg = res.ok ? "Color cleared" : (res.error ?? "Failed to clear color")
-                                statusBanner = msg
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                                    if statusBanner == msg { statusBanner = nil }
-                                }
+                                _ = await client.setChatColor(chatId: liveChat.id, color: nil)
                             }
                         } label: {
-                            Label("Clear Color", systemImage: "xmark.circle")
+                            HStack(spacing: 4) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text("Clear")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(AGYTheme.textSecondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(AGYTheme.surfaceElevated)
+                            .overlay(Capsule().stroke(AGYTheme.border, lineWidth: 1))
+                            .clipShape(Capsule())
                         }
-                    }
-                } label: {
-                    if let tag = liveChat.resolvedColorTag {
-                        Image(systemName: "circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(tag.color)
-                    } else {
-                        Image(systemName: "tag")
-                            .font(.system(size: 14))
-                            .foregroundStyle(AGYTheme.textPrimary)
+                        .buttonStyle(.plain)
                     }
                 }
-                .accessibilityLabel("Color tag")
-                Button {
-                    Task {
-                        let res = await client.pinChat(chatId: liveChat.id, pinned: !liveChat.pinned)
-                        bannerIsError = !res.ok
-                        let msg = res.ok ? (res.pinned ? "Pinned" : "Unpinned") : (res.error ?? "Failed to update pin")
-                        statusBanner = msg
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                            if statusBanner == msg { statusBanner = nil }
-                        }
-                    }
-                } label: {
-                    Image(systemName: liveChat.pinned ? "pin.fill" : "pin")
-                        .font(.system(size: 14))
-                        .foregroundStyle(liveChat.pinned ? Color(red: 0.95, green: 0.62, blue: 0.16) : AGYTheme.textPrimary)
-                }
-                .accessibilityLabel(liveChat.pinned ? "Unpin chat" : "Pin chat")
-                Button {
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+            .background(AGYTheme.surface)
+            .overlay(Rectangle().fill(AGYTheme.divider).frame(height: 1), alignment: .top)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    @ViewBuilder
+    private var sectionDivider: some View {
+        Rectangle().fill(AGYTheme.divider).frame(height: 1)
+    }
+
+    @ViewBuilder
+    private var messagesScrollSection: some View {
+        // Messages + Live Thinking + Queue (Antigravity editorial markdown style)
+        ScrollViewReader { proxy in
+            ScrollView {
+                messagesListContent
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                TapGesture().onEnded {
                     isComposerFocused = false
                     dismissKeyboard()
-                    showLivePreviewsHub = true
-                } label: {
-                    Image(systemName: "network")
-                        .font(.system(size: 14))
-                        .foregroundStyle(client.localPortsCount > 0 ? Color(red: 0.24, green: 0.84, blue: 0.54) : AGYTheme.textPrimary)
                 }
-                .accessibilityLabel("Live Previews")
-                Button {
-                    isComposerFocused = false
-                    dismissKeyboard()
-                    artifactsSheetTargetChatId = nil
-                    artifactsSheetInitialName = nil
-                    showArtifactsDiffSheet = true
-                } label: {
-                    Image(systemName: "doc.text.magnifyingglass")
-                        .font(.system(size: 14))
+            )
+            .overlay(alignment: .trailing) {
+                AGYChatScrollbarOverlay(controller: scrollController)
+            }
+            .onChange(of: messages.count) { _, _ in
+                if shouldShowThinkingCard {
+                    withAnimation { proxy.scrollTo("live-thinking", anchor: .bottom) }
+                } else if let last = messages.last {
+                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
                 }
-                Button {
-                    Task {
-                        await client.openOnMac(chatId: liveChat.id, projectId: liveChat.projectId)
+            }
+            .onChange(of: shouldShowThinkingCard) { _, isShowing in
+                if isShowing {
+                    withAnimation { proxy.scrollTo("live-thinking", anchor: .bottom) }
+                }
+            }
+            .onChange(of: liveChat.isWorking) { _, running in
+                if running {
+                    if awaitingAgentResponseSince != nil {
+                        awaitingObservedRunning = true
                     }
-                } label: {
-                    Image(systemName: "laptopcomputer")
-                        .font(.system(size: 14))
+                } else if awaitingObservedRunning && liveThinking.isEmpty && liveTools.isEmpty {
+                    clearOptimisticThinking()
+                }
+            }
+            .onChange(of: queuedMessages.count) { _, _ in
+                if let lastQ = queuedMessages.last {
+                    withAnimation { proxy.scrollTo("queued-\(lastQ.id)", anchor: .bottom) }
+                }
+            }
+            .onChange(of: chatOutbox.count) { _, _ in
+                if let lastOut = chatOutbox.last {
+                    withAnimation { proxy.scrollTo("outbox-\(lastOut.id.uuidString)", anchor: .bottom) }
+                }
+            }
+            .onChange(of: pendingQuestions.count) { _, newCount in
+                if newCount > 0 {
+                    withAnimation { proxy.scrollTo("pending-questions-card", anchor: .bottom) }
+                }
+            }
+            .onChange(of: effectiveAgentError) { _, newErr in
+                if newErr != nil {
+                    withAnimation { proxy.scrollTo("agent-error-card", anchor: .bottom) }
                 }
             }
         }
-        .onAppear {
-            client.currentlyViewedChatId = chat.id
-            client.markCompletedAsSeenLocally(chatId: chat.id)
-            restoreSavedChatStateIfNeeded()
-            Task {
-                await client.fetchSlashCommands(projectId: liveChat.projectId)
-                if selectedSlashCommand == nil,
-                   let savedCmdName = client.chatDrafts[chat.id]?.slashCommandName {
-                    selectedSlashCommand = client.slashCommands.first(where: { $0.name == savedCmdName })
+    }
+
+    @ViewBuilder
+    private var messagesListContent: some View {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            if isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 24)
+            } else if messages.isEmpty {
+                Text("No messages yet")
+                    .font(.caption)
+                    .foregroundStyle(AGYTheme.textMuted)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 24)
+            } else {
+                ForEach(messages) { msg in
+                    messageRow(for: msg)
                 }
             }
-            if messages.isEmpty {
-                if let inMem = client.cachedChatStream(for: chat.id) {
-                    messages = inMem.messages
-                    if liveChat.isWorking {
-                        liveThinking = inMem.liveThinking ?? ""
-                        liveTools = inMem.liveTools ?? []
+
+            // Live agent reasoning + active tools
+            if shouldShowThinkingCard && !shouldShowThinkingAfterOutbox {
+                liveThinkingCard
+                    .id("live-thinking")
+            }
+
+            // Interactive Pending Questions card (choose answer directly on iPhone!)
+            if !pendingQuestions.isEmpty {
+                pendingQuestionsCard
+                    .id("pending-questions-card")
+            }
+
+            // Agent Terminated Due to Error card + Retry button
+            if let errInfo = effectiveAgentError {
+                agentErrorRetryCard(errInfo)
+                    .id("agent-error-card")
+            }
+
+            queuedMessagesSection
+
+            // Local Outbox (sending / unsent messages preserved across disconnects)
+            if !chatOutbox.isEmpty {
+                ForEach(chatOutbox) { outMsg in
+                    outboxBubbleView(outMsg)
+                        .id("outbox-\(outMsg.id.uuidString)")
+                }
+            }
+
+            // Optimistic Thinking card immediately below newly sent message
+            if shouldShowThinkingAfterOutbox {
+                liveThinkingCard
+                    .id("live-thinking")
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 14)
+        .padding(.vertical, 10)
+        .background(AGYScrollViewIntrospector(controller: scrollController))
+    }
+
+    @ViewBuilder
+    private func messageRow(for msg: WatchMessage) -> some View {
+        if msg.isUser {
+            userMessageRow(msg)
+        } else {
+            assistantMessageRow(msg)
+        }
+    }
+
+    @ViewBuilder
+    private func userMessageRow(_ msg: WatchMessage) -> some View {
+        // Understated matte-dark user bubble (+ attached photos/files)
+        HStack {
+            Spacer(minLength: 36)
+            VStack(alignment: .trailing, spacing: 6) {
+                if !msg.attachments.isEmpty {
+                    AGYMessageAttachmentsView(
+                        attachments: msg.attachments,
+                        alignTrailing: true
+                    ) { media, gallery in
+                        previewGallery = gallery
+                        previewMedia = media
                     }
-                    queuedMessages = inMem.queuedMessages ?? []
-                    if liveChat.isWaiting {
-                        pendingQuestions = inMem.pendingQuestions ?? []
+                }
+                let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    Text(msg.text)
+                        .font(.system(size: 14.5))
+                        .foregroundStyle(AGYTheme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(AGYTheme.surfaceElevated)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                                .stroke(AGYTheme.border, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                    // Subtle timestamp + copy footer
+                    HStack(spacing: 10) {
+                        let rel = formatRelativeTime(msg.timestamp)
+                        if !rel.isEmpty {
+                            Text(rel == "now" ? "just now" : rel)
+                                .font(.system(size: 11))
+                                .foregroundStyle(AGYTheme.textMuted)
+                        }
+                        Button {
+                            copyMessageText(msg)
+                        } label: {
+                            Image(systemName: copiedMessageId == msg.id ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 12))
+                                .foregroundStyle(copiedMessageId == msg.id ? Color.green : AGYTheme.textMuted)
+                                .padding(.vertical, 2)
+                                .padding(.horizontal, 4)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Copy message")
                     }
-                    if !liveChat.isWorking {
-                        agentError = inMem.agentError
+                    .padding(.trailing, 2)
+                }
+            }
+        }
+        .id(msg.id)
+    }
+
+    @ViewBuilder
+    private func assistantMessageRow(_ msg: WatchMessage) -> some View {
+        // Full-width flat editorial Markdown response (no bubble, just like Antigravity!)
+        let msgListItems = AGYMarkdownListCache.shared.items(for: msg.text, messageId: msg.id)
+        let isMsgSelecting = selectingMessageIds.contains(msg.id)
+        let msgSelectionMap = selectionOrderMap(forMessageId: msg.id)
+        let selectedInMsgCount = msgSelectionMap.count
+
+        VStack(alignment: .leading, spacing: 8) {
+            if isMsgSelecting && !msgListItems.isEmpty {
+                messageListSelectionHeader(
+                    msgId: msg.id,
+                    items: msgListItems,
+                    selectedCount: selectedInMsgCount
+                )
+            } else if msgListItems.count >= 3 {
+                HStack {
+                    Spacer()
+                    messageSelectPillButton(
+                        msgId: msg.id,
+                        totalCount: msgListItems.count,
+                        selectedCount: selectedInMsgCount,
+                        isSelecting: false
+                    )
+                }
+            }
+
+            if !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                AGYMarkdownView(
+                    markdown: msg.text,
+                    messageId: msg.id,
+                    chatId: liveChat.id,
+                    isSelecting: isMsgSelecting,
+                    selectionOrderByKey: msgSelectionMap,
+                    hasSelectableList: !msgListItems.isEmpty,
+                    onToggleItem: { item in
+                        toggleSelectedListItem(item)
+                    },
+                    onSetItemSelected: { item, shouldSelect in
+                        setListItemSelected(item, selected: shouldSelect)
+                    },
+                    onActivateSelectionWithBlock: { tappedBlockId in
+                        activateSelectionForMessage(
+                            msgId: msg.id,
+                            items: msgListItems,
+                            initialBlockId: tappedBlockId
+                        )
+                    },
+                    onTapImage: { media, gallery in
+                        previewGallery = gallery
+                        previewMedia = media
+                    },
+                    onOpenFileLink: handleFileLinkTap
+                )
+                .equatable()
+            }
+            let displayAttachments = AGYMediaHelper.filterOutInlineAttachments(
+                msg.attachments,
+                in: msg.text
+            )
+            if !displayAttachments.isEmpty {
+                AGYMessageAttachmentsView(
+                    attachments: displayAttachments,
+                    alignTrailing: false
+                ) { media, gallery in
+                    previewGallery = gallery
+                    previewMedia = media
+                }
+            }
+
+            // Subtle timestamp + interactive list picker + copy footer
+            HStack(spacing: 10) {
+                if !msgListItems.isEmpty || isMsgSelecting || selectedInMsgCount > 0 {
+                    messageSelectPillButton(
+                        msgId: msg.id,
+                        totalCount: msgListItems.count,
+                        selectedCount: selectedInMsgCount,
+                        isSelecting: isMsgSelecting
+                    )
+                }
+
+                Spacer()
+                let rel = formatRelativeTime(msg.timestamp)
+                if !rel.isEmpty {
+                    Text(rel == "now" ? "just now" : rel)
+                        .font(.system(size: 11))
+                        .foregroundStyle(AGYTheme.textMuted)
+                }
+                Button {
+                    copyMessageText(msg)
+                } label: {
+                    Image(systemName: copiedMessageId == msg.id ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 12))
+                        .foregroundStyle(copiedMessageId == msg.id ? Color.green : AGYTheme.textMuted)
+                        .padding(.vertical, 2)
+                        .padding(.horizontal, 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Copy message")
+            }
+            .padding(.top, 2)
+        }
+        .padding(.horizontal, 2)
+        .id(msg.id)
+    }
+
+    @ViewBuilder
+    private var queuedMessagesSection: some View {
+        // Queued messages
+        if !queuedMessages.isEmpty {
+            ForEach(queuedMessages) { q in
+                let isReturning = (cancellingQueuedId == q.id)
+                let isSendingNow = (sendingQueuedId == q.id)
+                let isQueueBusy = (cancellingQueuedId != nil || sendingQueuedId != nil)
+                queuedMessageRow(q)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func queuedMessageRow(_ q: QueuedMessage) -> some View {
+        HStack {
+            Spacer(minLength: 32)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("⏳ Queued")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.orange)
+                    Spacer(minLength: 6)
+
+                    Button {
+                        guard !isQueueBusy else { return }
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        Task { await sendQueuedImmediately(q) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isSendingNow {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.black)
+                            } else {
+                                Image(systemName: "bolt.fill")
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            Text(isSendingNow ? "Sending..." : "Send Now")
+                                .font(.system(size: 10.5, weight: .bold))
+                        }
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 3.5)
+                        .background(Color.orange)
+                        .clipShape(Capsule())
                     }
-                    isLoading = inMem.messages.isEmpty && pendingQuestions.isEmpty && agentError == nil
+                    .buttonStyle(.plain)
+                    .disabled(isQueueBusy)
+
+                    Button {
+                        guard !isQueueBusy else { return }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        Task { await returnQueuedToComposer(q) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isReturning {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.orange)
+                            } else {
+                                Image(systemName: "arrow.uturn.down")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            Text(isReturning ? "Returning..." : "Return")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color.orange.opacity(0.16))
+                        .overlay(
+                            Capsule().stroke(Color.orange.opacity(0.45), lineWidth: 0.8)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isQueueBusy)
+                }
+                Text(q.text)
+                    .font(.system(size: 14))
+                    .foregroundStyle(AGYTheme.textPrimary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13)
+                    .strokeBorder(Color.orange.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 13))
+        }
+        .id("queued-\(q.id)")
+    }
+
+    @ViewBuilder
+    private var failedOutboxBannerSection: some View {
+        if client.isConnected && !failedOutbox.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.red)
+                Text(failedOutbox.count == 1
+                     ? "Back online · 1 unsent message"
+                     : "Back online · \(failedOutbox.count) unsent")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(AGYTheme.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    Task {
+                        beginOptimisticThinking()
+                        let sent = await client.retryAllFailedOutboxMessages(for: chat.id)
+                        if sent > 0 {
+                            bannerIsError = false
+                            statusBanner = sent == 1 ? "✓ Message sent" : "✓ Sent: \(sent)"
+                            try? await Task.sleep(nanoseconds: 150_000_000)
+                            await loadMessages(forceFresh: true)
+                        } else {
+                            clearOptimisticThinking()
+                        }
+                    }
+                } label: {
+                    Text(failedOutbox.count == 1 ? "Send" : "Send All")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(AGYTheme.accent)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.red.opacity(0.10))
+            .overlay(Rectangle().fill(Color.red.opacity(0.28)).frame(height: 1), alignment: .top)
+        }
+    }
+
+    @ViewBuilder
+    private var statusBannerSection: some View {
+        if let banner = statusBanner {
+            HStack(spacing: 8) {
+                Text(banner)
+                    .font(.caption2)
+                    .foregroundStyle(bannerIsError ? .red : .green)
+                if bannerIsError && voiceRecorder.permissionDenied {
+                    Button("Open Settings") {
+                        voiceRecorder.openAppSettings()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(AGYTheme.accent)
+                    .clipShape(Capsule())
+                }
+            }
+            .padding(.vertical, 3)
+        }
+    }
+
+    @ViewBuilder
+    private var selectedItemsTraySection: some View {
+        // Selected list items tray (numbered chips + Insert / Copy / Clear)
+        if !selectedListItems.isEmpty {
+            AGYSelectedItemsTrayView(
+                items: selectedListItems,
+                isExpanded: $isSelectedItemsTrayExpanded,
+                onRemoveItem: { item in
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    selectedListItems.removeAll { $0.key == item.key }
+                    if selectedListItems.isEmpty {
+                        isSelectedItemsTrayExpanded = false
+                    }
+                },
+                onInsertIntoComposer: {
+                    insertSelectedItemsIntoComposer()
+                },
+                onCopyAll: {
+                    copySelectedItemsToClipboard()
+                },
+                onClearAll: {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        selectedListItems.removeAll()
+                        selectingMessageIds.removeAll()
+                        isSelectedItemsTrayExpanded = false
+                    }
+                }
+            )
+            .padding(.horizontal, 10)
+            .padding(.top, 4)
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+    }
+
+    @ViewBuilder
+    private var attachmentPreviewSection: some View {
+        // Multi-attachment preview strip (thumbnails + filenames + individual remove)
+        if !pendingAttachments.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(pendingAttachments) { item in
+                        HStack(spacing: 6) {
+                            if let thumb = item.thumbnail {
+                                Image(uiImage: thumb)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 26, height: 26)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                            } else {
+                                Image(systemName: "doc.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(AGYTheme.accent)
+                            }
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(item.name)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(AGYTheme.textPrimary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 110, alignment: .leading)
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(item.data.count), countStyle: .file))
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(AGYTheme.textSecondary)
+                            }
+                            Button {
+                                pendingAttachments.removeAll { $0.id == item.id }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(AGYTheme.textSecondary)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(AGYTheme.surfaceElevated)
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(AGYTheme.border, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var slashCommandPopupSection: some View {
+        if !matchingSlashCommands.isEmpty {
+            SlashCommandPopupView(commands: matchingSlashCommands) { cmd in
+                selectedSlashCommand = cmd
+                draftText = stripSlashFilterPrefix(from: draftText, commands: client.slashCommands)
+                showSlashMenu = false
+                isComposerFocused = true
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 4)
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+    }
+
+    @ViewBuilder
+    private var composerSection: some View {
+        // Floating Antigravity-style composer card (input + attachments + slash commands + model picker + send)
+        VStack(spacing: 8) {
+            if let cmd = selectedSlashCommand {
+                SelectedSlashCommandChipView(command: cmd) {
+                    selectedSlashCommand = nil
+                }
+            }
+
+            composerInputField
+            composerActionRow
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(AGYTheme.surface)
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(AGYTheme.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(AGYTheme.bg)
+    }
+
+    @ViewBuilder
+    private var composerInputField: some View {
+        let composerPlaceholder: String = {
+            if let cmd = selectedSlashCommand {
+                if !selectedListItems.isEmpty {
+                    return "Instruction for /\(cmd.name) on \(selectedListItems.count) selected..."
+                }
+                return "Message for /\(cmd.name)... (optional)"
+            }
+            if !selectedListItems.isEmpty {
+                return "Instruction for \(selectedListItems.count) selected (or tap mic)..."
+            }
+            return pendingAttachments.isEmpty ? "Ask anything or /command..." : "Comment on files..."
+        }()
+
+        TextField(composerPlaceholder, text: $draftText, axis: .vertical)
+            .font(.system(size: 14))
+            .foregroundStyle(AGYTheme.textPrimary)
+            .lineLimit(1...4)
+            .focused($isComposerFocused)
+            .submitLabel(.send)
+            .onSubmit {
+                triggerSendFromUI()
+            }
+    }
+
+    @ViewBuilder
+    private var composerActionRow: some View {
+        HStack(spacing: 8) {
+            Menu {
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    Button {
+                        showCamera = true
+                    } label: {
+                        Label("Take Photo", systemImage: "camera")
+                    }
+                }
+                Button {
+                    showPhotoPicker = true
+                } label: {
+                    Label("Photos / Videos (multi-select)", systemImage: "photo.on.rectangle.angled")
+                }
+                Button {
+                    showFileImporter = true
+                } label: {
+                    Label("Choose Files", systemImage: "doc.badge.plus")
+                }
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(pendingAttachments.isEmpty ? AGYTheme.textSecondary : AGYTheme.accent)
+                        .frame(width: 28, height: 28)
+                        .background(AGYTheme.surfaceElevated)
+                        .clipShape(Circle())
+                    if !pendingAttachments.isEmpty {
+                        Text("\(pendingAttachments.count)")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.black)
+                            .frame(width: 14, height: 14)
+                            .background(AGYTheme.accent)
+                            .clipShape(Circle())
+                            .offset(x: 4, y: -3)
+                    }
+                }
+            }
+            .disabled(isSending)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                if showSlashMenu || slashCommandFilterQuery(for: draftText) != nil {
+                    showSlashMenu = false
+                    if draftText == "/" { draftText = "" }
                 } else {
+                    showSlashMenu = true
+                    Task { await client.fetchSlashCommands(projectId: liveChat.projectId) }
+                }
+            } label: {
+                let isSlashActive = showSlashMenu || selectedSlashCommand != nil || slashCommandFilterQuery(for: draftText) != nil
+                Text("/")
+                    .font(.system(size: 14, weight: .bold, design: .monospaced))
+                    .foregroundStyle(isSlashActive ? Color.black : AGYTheme.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(isSlashActive ? AGYTheme.accent : AGYTheme.surfaceElevated)
+                    .clipShape(Circle())
+            }
+            .disabled(isSending)
+
+            ModelPickerPill { err in
+                bannerIsError = true
+                statusBanner = err
+            }
+
+            Spacer(minLength: 4)
+
+            if voiceRecorder.isRecording {
+                composerVoiceRecordingControls
+            } else {
+                composerMicAndSendControls
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var composerVoiceRecordingControls: some View {
+        HStack(spacing: 6) {
+            Button {
+                voiceRecorder.cancelRecording()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(AGYTheme.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(AGYTheme.surfaceElevated)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Task { await finishAndSendVoiceFromUI() }
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 6, height: 6)
+                    Text(String(format: "%d:%02d", voiceRecorder.elapsedSeconds / 60, voiceRecorder.elapsedSeconds % 60))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(Color.red)
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private var composerMicAndSendControls: some View {
+        HStack(spacing: 8) {
+            if pendingAttachments.isEmpty && draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let hasSelectedContext = !selectedListItems.isEmpty
+                Button {
                     Task {
-                        if let diskStream = await client.loadCachedChatStreamAsync(for: chat.id),
-                           self.messages.isEmpty {
-                            self.messages = diskStream.messages
-                            if self.liveChat.isWorking {
-                                self.liveThinking = diskStream.liveThinking ?? ""
-                                self.liveTools = diskStream.liveTools ?? []
-                            }
-                            self.queuedMessages = diskStream.queuedMessages ?? []
-                            if self.liveChat.isWaiting && self.pendingQuestions.isEmpty {
-                                self.pendingQuestions = diskStream.pendingQuestions ?? []
-                            }
-                            if !self.liveChat.isWorking && self.agentError == nil {
-                                self.agentError = diskStream.agentError
-                            }
-                            if !diskStream.messages.isEmpty || !self.pendingQuestions.isEmpty || self.agentError != nil {
-                                self.isLoading = false
+                        let ok = await voiceRecorder.startRecording()
+                        if !ok, let err = voiceRecorder.errorMessage {
+                            bannerIsError = true
+                            statusBanner = err
+                            if voiceRecorder.permissionDenied {
+                                showMicPermissionAlert = true
                             }
                         }
                     }
+                } label: {
+                    Group {
+                        if isSendingVoice {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(AGYTheme.accent)
+                        } else {
+                            Image(systemName: "mic.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(hasSelectedContext ? AGYTheme.accent : AGYTheme.textPrimary)
+                        }
+                    }
+                    .frame(width: 30, height: 30)
+                    .background(hasSelectedContext ? AGYTheme.accent.opacity(0.16) : AGYTheme.surfaceElevated)
+                    .overlay(
+                        Circle()
+                            .stroke(hasSelectedContext ? AGYTheme.accent.opacity(0.55) : Color.clear, lineWidth: 1)
+                    )
+                    .clipShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .disabled(isSending || isSendingVoice || !client.isConnected)
+                .accessibilityLabel(hasSelectedContext ? "Record voice instruction for selected items" : "Record voice message")
             }
-        }
-        .onChange(of: client.didRestoreDrafts) { _, restored in
-            if restored {
-                restoreSavedChatStateIfNeeded()
+
+            if liveChat.isWorking && canSend {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    triggerSendFromUI(forceSend: true)
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("Now")
+                            .font(.system(size: 11.5, weight: .bold))
+                    }
+                    .foregroundStyle(Color.black)
+                    .padding(.horizontal, 9.5)
+                    .frame(height: 30)
+                    .background(Color.orange)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isSending)
+                .accessibilityLabel("Send immediately without queueing")
             }
-        }
-        .alert("Microphone Access Required", isPresented: $showMicPermissionAlert) {
-            Button("Open Settings") {
-                voiceRecorder.openAppSettings()
+
+            Button {
+                triggerSendFromUI(forceSend: false)
+            } label: {
+                Group {
+                    if isSending {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(canSend ? Color.black : AGYTheme.textMuted)
+                    }
+                }
+                .frame(width: 30, height: 30)
+                .background(canSend ? AGYTheme.accent : AGYTheme.surfaceElevated)
+                .clipShape(Circle())
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Enable microphone access in iPhone Settings to record voice messages.")
-        }
-        .onChange(of: liveChat.phase) { _, newPhase in
-            if newPhase == "completed" {
-                client.markCompletedAsSeenLocally(chatId: chat.id)
-            }
-        }
-        .onChange(of: client.deepLinkNavigationRevision) { _, _ in
-            showLivePreviewsHub = false
-            showArtifactsDiffSheet = false
-            previewMedia = nil
-            showPhotoPicker = false
-            showCamera = false
-            showFileImporter = false
-            Task {
-                await loadMessages(forceFresh: true)
-            }
-        }
-        .onChange(of: draftText) { _, newValue in
-            if selectedSlashCommand == nil,
-               let promoted = extractTypedSlashCommand(from: newValue, commands: client.slashCommands, requireTrailingWhitespace: true) {
-                selectedSlashCommand = promoted.command
-                draftText = promoted.remainder
-                return
-            }
-            persistCurrentChatDraftState(immediate: false)
-        }
-        .onChange(of: selectedSlashCommand) { _, _ in
-            persistCurrentChatDraftState(immediate: false)
-        }
-        .onChange(of: pendingAttachments) { _, _ in
-            persistCurrentChatDraftState(immediate: false)
-        }
-        .onChange(of: selectedListItems) { _, _ in
-            persistCurrentChatDraftState(immediate: false)
-        }
-        .onChange(of: selectingMessageIds) { _, _ in
-            persistCurrentChatDraftState(immediate: false)
-        }
-        .onChange(of: selectedOptionsByQ) { _, _ in
-            persistCurrentChatDraftState(immediate: false)
-        }
-        .onChange(of: writeInByQ) { _, _ in
-            persistCurrentChatDraftState(immediate: false)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            persistCurrentChatDraftState(immediate: true)
-        }
-        .onDisappear {
-            if voiceRecorder.isRecording {
-                voiceRecorder.cancelRecording()
-            }
-            persistCurrentChatDraftState(immediate: true)
-            if liveChat.isCompleted {
-                client.markCompletedAsSeenLocally(chatId: chat.id)
-            }
-            if client.currentlyViewedChatId == chat.id {
-                client.currentlyViewedChatId = nil
-            }
-        }
-        .task {
-            let needsFullFetch = messages.isEmpty || liveChat.isWorking || liveChat.isWaiting
-            await loadMessages(forceFresh: needsFullFetch)
-            Task { await client.refreshStatus() }
-            while !Task.isCancelled {
-                let isActive = liveChat.isWorking || liveChat.isWaiting || isOptimisticallyThinking || !liveThinking.isEmpty
-                let sleepNanos: UInt64 = isActive ? 850_000_000 : 2_500_000_000
-                try? await Task.sleep(nanoseconds: sleepNanos)
-                if Task.isCancelled { break }
-                await loadMessages(forceFresh: false)
+            .disabled(isSending || !canSend)
+            .contextMenu {
+                if liveChat.isWorking && canSend {
+                    Button {
+                        triggerSendFromUI(forceSend: true)
+                    } label: {
+                        Label("Send Immediately", systemImage: "bolt.fill")
+                    }
+                    Button {
+                        triggerSendFromUI(forceSend: false)
+                    } label: {
+                        Label("Queue After Turn", systemImage: "clock")
+                    }
+                }
             }
         }
     }
