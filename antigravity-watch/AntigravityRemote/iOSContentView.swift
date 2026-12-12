@@ -4839,9 +4839,6 @@ struct iOSChatDetailView: View {
         // Queued messages
         if !queuedMessages.isEmpty {
             ForEach(queuedMessages) { q in
-                let isReturning = (cancellingQueuedId == q.id)
-                let isSendingNow = (sendingQueuedId == q.id)
-                let isQueueBusy = (cancellingQueuedId != nil || sendingQueuedId != nil)
                 queuedMessageRow(q)
             }
         }
@@ -4849,6 +4846,9 @@ struct iOSChatDetailView: View {
 
     @ViewBuilder
     private func queuedMessageRow(_ q: QueuedMessage) -> some View {
+        let isReturning = (cancellingQueuedId == q.id)
+        let isSendingNow = (sendingQueuedId == q.id)
+        let isQueueBusy = (cancellingQueuedId != nil || sendingQueuedId != nil)
         HStack {
             Spacer(minLength: 32)
             VStack(alignment: .leading, spacing: 6) {
